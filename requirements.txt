@@ -1,0 +1,6 @@
+opencv-contrib-python>=4.8
+mediapipe
+numpy
+flask
+matplotlib
+paho-mqtt>=2.0
