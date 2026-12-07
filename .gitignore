@@ -1,14 +1,13 @@
-# model files are big - get them with: python download_models.py
+# big model files, download with download_models.py
 models/
 
-# private: photos of people, saved face embeddings, alert snapshots
+# photos of people + face data + snapshots, keep these private
+photos/
+test_photos/
 data/
 events/
 
-# Python / OS
-__pycache__/
-*.pyc
 venv/
-.venv/
+__pycache__/
 .DS_Store
 camera_test.jpg

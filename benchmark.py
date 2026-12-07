@@ -1,79 +1,73 @@
-"""Speed test: how long does each model take on this device?
-
-  python benchmark.py                    # 100 frames from the camera (stand in front of it)
-  python benchmark.py --images data/test # use saved photos instead
-
-Run it on your laptop AND on the Pi - the comparison is a nice result for the poster.
-Saves results/benchmark_<device>.csv
-"""
-import argparse
-import platform
-import statistics
-import time
-from pathlib import Path
+# Speed test - how long does each model take?
+# Stand in front of the camera and run:  python benchmark.py
+# Run it on the laptop and on the Pi so we can compare them.
 
 import cv2
+import platform
+import time
 
-import config
-from models import BlinkDetector, FaceDetector, FaceRecognizer, PersonDetector
+import face_stuff
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--n", type=int, default=100)
-parser.add_argument("--images")
-args = parser.parse_args()
+face_stuff.load_face_models()
+face_stuff.load_mediapipe_models()
 
-if args.images:
-    paths = [p for p in Path(args.images).rglob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"}]
-    frames = [cv2.resize(cv2.imread(str(p)), (config.FRAME_WIDTH, config.FRAME_HEIGHT)) for p in paths]
-    frames = (frames * (args.n // max(1, len(frames)) + 1))[:args.n]
-else:
-    cap = cv2.VideoCapture(config.CAMERA_INDEX)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
-    frames = [cap.read()[1] for _ in range(args.n)]
-    cap.release()
-if not frames:
-    raise SystemExit("no frames")
+cam = cv2.VideoCapture(0)
+cam.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-person, fdet, frec, blink = PersonDetector(), FaceDetector(), FaceRecognizer(), BlinkDetector()
-times = {k: [] for k in ["person_det", "face_det", "face_embed", "blink", "total"]}
+person_times = []
+face_times = []
+embed_times = []
+blink_times = []
+
+print("testing 50 frames, stay in front of the camera...")
+for i in range(55):
+    ret, frame = cam.read()
+    if not ret:
+        break
+
+    t = time.time()
+    face_stuff.detect_objects(frame)
+    t_person = time.time() - t
+
+    t = time.time()
+    faces = face_stuff.find_faces(frame)
+    t_face = time.time() - t
+
+    if i < 5:
+        continue   # skip the first few frames, the first runs are always slower
+
+    person_times.append(t_person)
+    face_times.append(t_face)
+
+    if len(faces) > 0:
+        t = time.time()
+        face_stuff.get_embedding(frame, face_stuff.biggest_face(faces))
+        embed_times.append(time.time() - t)
+
+        t = time.time()
+        face_stuff.blink_score(frame)
+        blink_times.append(time.time() - t)
+
+cam.release()
 
 
-def timed(key, fn, *a):
-    t0 = time.perf_counter()
-    out = fn(*a)
-    times[key].append((time.perf_counter() - t0) * 1000)
-    return out
+def avg_ms(times):
+    if len(times) == 0:
+        return 0
+    return round(sum(times) / len(times) * 1000, 1)
 
 
-for i, frame in enumerate(frames):
-    t0 = time.perf_counter()
-    if person.ok:
-        timed("person_det", person.detect, frame)
-    faces = timed("face_det", fdet.detect, frame)
-    if faces:
-        face = max(faces, key=lambda f: f[2] * f[3])
-        timed("face_embed", frec.embed, frame, face)
-        if blink.ok:
-            timed("blink", blink.eye_closed_score, frame, face)
-    if i >= 5:                                 # skip warm-up frames
-        times["total"].append((time.perf_counter() - t0) * 1000)
+total = avg_ms(person_times) + avg_ms(face_times) + avg_ms(embed_times) + avg_ms(blink_times)
+report = "device: " + platform.node() + " (" + platform.machine() + ")\n"
+report += "person detector: " + str(avg_ms(person_times)) + " ms\n"
+report += "face detector:   " + str(avg_ms(face_times)) + " ms\n"
+report += "face embedding:  " + str(avg_ms(embed_times)) + " ms\n"
+report += "blink check:     " + str(avg_ms(blink_times)) + " ms\n"
+report += "total:           " + str(round(total, 1)) + " ms  (about " + str(round(1000 / total, 1)) + " frames/sec)\n"
+print(report)
 
-device = platform.node() or "device"
-print(f"\nDevice: {device} ({platform.machine()}), {len(frames)} frames, "
-      f"{config.FRAME_WIDTH}x{config.FRAME_HEIGHT}")
-print(f"{'stage':12s} {'mean ms':>8s} {'p95 ms':>8s} {'runs':>5s}")
-config.RESULTS_DIR.mkdir(exist_ok=True)
-lines = ["stage,mean_ms,p95_ms,runs"]
-for k, v in times.items():
-    v = v[5:] if k != "total" and len(v) > 10 else v
-    if not v:
-        continue
-    p95 = sorted(v)[int(0.95 * (len(v) - 1))]
-    print(f"{k:12s} {statistics.mean(v):8.1f} {p95:8.1f} {len(v):5d}")
-    lines.append(f"{k},{statistics.mean(v):.1f},{p95:.1f},{len(v)}")
-if times["total"]:
-    print(f"\n=> about {1000 / statistics.mean(times['total']):.1f} frames per second when awake")
-out = config.RESULTS_DIR / f"benchmark_{device}.csv"
-out.write_text("\n".join(lines) + "\n")
-print(f"saved {out}")
+import os
+os.makedirs("results", exist_ok=True)
+with open("results/speed_" + platform.node() + ".txt", "w") as f:
+    f.write(report)

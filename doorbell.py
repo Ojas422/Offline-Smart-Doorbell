@@ -1,268 +1,205 @@
-"""The smart doorbell.  Everything runs on this device - no cloud.
-
-  python doorbell.py               # window on screen + web page at http://<this-device>:5000
-  python doorbell.py --headless    # Pi over SSH: no window, just the web page
-  python doorbell.py --video clip.mp4   # run on a recorded video instead of the camera
-
-Pipeline for each frame:
-  motion check  ->  person detector (TFLite)  ->  face detector (YuNet)
-  ->  face embedding (SFace)  ->  known / unknown  ->  liveness (blink) for known faces
-  ->  alert (log file + snapshot + web page [+ MQTT])
-The heavy models only run for a few seconds after motion, which saves CPU on the Pi.
-"""
-import argparse
-import json
-import threading
-import time
-from collections import defaultdict, deque
-from datetime import datetime
+# Offline smart doorbell - main program
+#
+# run on the laptop:      python doorbell.py
+# run on the Pi (ssh):    python doorbell.py --headless
+#   (and run "python webpage.py" in a second terminal to see it on your phone)
+#
+# Steps for every frame:
+#   1. check for motion (if nothing moved for a few seconds, skip the models to save CPU)
+#   2. person detector -> is there a person? (also looks for pizza)
+#   3. find the face and turn it into an embedding
+#   4. compare with the saved embeddings of Ojas/Munir -> known or unknown
+#   5. if known, make sure they blink (a photo can't blink = anti-spoofing)
+#   6. alert: save a snapshot + write it to events/log.txt
 
 import cv2
 import numpy as np
+import os
+import pickle
+import sys
+import time
+from datetime import datetime
 
-import config
-from models import BlinkDetector, FaceDetector, FaceRecognizer, KnownFaces, PersonDetector
+import face_stuff
 
-GREEN, RED, YELLOW, BLUE, WHITE = (0, 200, 0), (0, 0, 255), (0, 220, 255), (255, 150, 0), (255, 255, 255)
+# ---- settings ----
+MATCH_THRESHOLD = 0.363     # OpenCV's suggested value for SFace, we can change it after testing
+MOTION_PIXELS = 200         # how many pixels have to change to count as motion
+STAY_AWAKE = 5              # seconds to keep checking after motion
+BLINK_TIME = 4              # seconds a known person has to blink
+ALERT_COOLDOWN = 15         # seconds before the same alert can happen again
+LIVENESS_ON = True          # turn off to show what happens without the blink check
+
+headless = "--headless" in sys.argv
+
+os.makedirs("events", exist_ok=True)
+
+print("loading models...")
+face_stuff.load_face_models()
+face_stuff.load_mediapipe_models()
+
+if not os.path.exists("data/known_faces.pkl"):
+    print("No known faces yet! Run take_photos.py and enroll.py first")
+    known_people = {}
+else:
+    with open("data/known_faces.pkl", "rb") as f:
+        known_people = pickle.load(f)
+print("known people:", list(known_people.keys()))
+
+last_alert_times = {}
 
 
-class Doorbell:
-    def __init__(self):
-        self.person_det = PersonDetector()
-        self.face_det = FaceDetector()
-        self.face_rec = FaceRecognizer()
-        self.known = KnownFaces()
-        self.blink = BlinkDetector()
-        print(f"known people: {sorted(set(self.known.names)) or 'none yet - run enroll.py'}")
+def alert(message, frame):
+    now = time.time()
+    if message in last_alert_times and now - last_alert_times[message] < ALERT_COOLDOWN:
+        return
+    last_alert_times[message] = now
 
-        self.prev_small = None
-        self.awake_until = 0.0
-        self.liveness = {}                    # name -> {"start", "seen_open", "blinked", "last_seen"}
-        self.unknown_streak = 0
-        self.person_no_face_since = None
-        self.last_alert = {}
-        self.timings = defaultdict(lambda: deque(maxlen=50))   # stage -> recent ms
-        self.events = deque(maxlen=50)
-        self.mqtt = self._connect_mqtt()
-        config.EVENTS_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    snap_name = datetime.now().strftime("%Y%m%d_%H%M%S") + ".jpg"
+    cv2.imwrite("events/" + snap_name, frame)
+    with open("events/log.txt", "a") as f:
+        f.write(stamp + " | " + message + " | " + snap_name + "\n")
+    print("ALERT:", stamp, message)
 
-    # ---------- helpers ----------
-    def _time(self, stage, fn, *a):
-        t0 = time.perf_counter()
-        out = fn(*a)
-        self.timings[stage].append((time.perf_counter() - t0) * 1000)
-        return out
 
-    def _connect_mqtt(self):
-        if not config.MQTT_ENABLED:
-            return None
-        try:
-            import paho.mqtt.client as mqtt
-            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-            client.connect(config.MQTT_HOST, 1883)
-            client.loop_start()
-            print(f"MQTT connected, publishing to {config.MQTT_TOPIC}")
-            return client
-        except Exception as e:                # keep running even if the broker is down
-            print(f"MQTT disabled: {e}")
-            return None
+cam = cv2.VideoCapture(0)
+cam.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-    def alert(self, kind, label, frame):
-        now = time.time()
-        if now - self.last_alert.get(label, 0) < config.ALERT_COOLDOWN_SEC:
-            return
-        self.last_alert[label] = now
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        snap = f"{stamp}_{kind}.jpg"
-        cv2.imwrite(str(config.EVENTS_DIR / snap), frame)
-        event = {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "kind": kind,
-                 "label": label, "snapshot": snap}
-        with open(config.EVENTS_DIR / "events.jsonl", "a") as f:
-            f.write(json.dumps(event) + "\n")
-        self.events.appendleft(event)
-        if self.mqtt:
-            self.mqtt.publish(config.MQTT_TOPIC, json.dumps(event))
-        print(f"[ALERT] {event['time']}  {label}")
+last_gray = None
+last_motion = 0
+unknown_count = 0
 
-    def motion(self, frame):
-        small = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(frame, (160, 120)), cv2.COLOR_BGR2GRAY), (5, 5), 0)
-        moved = False
-        if self.prev_small is not None:
-            diff = cv2.absdiff(small, self.prev_small)
-            moved = np.mean(diff > 25) > config.MOTION_PIXEL_FRACTION
-        self.prev_small = small
-        return moved
+# blink check variables
+checking_name = None
+check_start = 0
+last_seen_known = 0
+eyes_were_open = False
+blinked = False
 
-    # ---------- main step ----------
-    def process(self, frame):
-        now = time.time()
-        view = frame.copy()
-        t_start = time.perf_counter()
+frame_count = 0
+loop_times = []
 
-        if self._time("motion", self.motion, frame):
-            self.awake_until = now + config.MOTION_STAY_AWAKE_SEC
-        if now > self.awake_until:
-            cv2.putText(view, "sleeping (no motion)", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, BLUE, 2)
-            return view
+print("doorbell running! (ctrl+c to stop)")
+while True:
+    ret, frame = cam.read()
+    if not ret:
+        print("camera problem")
+        break
+    start = time.time()
+    now = time.time()
+    display = frame.copy()
 
-        # 1) person + delivery objects
-        people, objects = self._time("person_det", self.person_det.detect, frame)
-        for label, score, (x, y, w, h) in people + objects:
-            cv2.rectangle(view, (x, y), (x + w, y + h), BLUE, 1)
-            cv2.putText(view, f"{label} {score:.2f}", (x, max(15, y - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, BLUE, 1)
-        if self.person_det.ok and not people:
-            self.person_no_face_since = None
-            self._show_timing(view, t_start)
-            return view
-        object_names = {o[0] for o in objects}
+    # 1. motion check - compare a small blurry gray version to the last frame
+    gray = cv2.cvtColor(cv2.resize(frame, (160, 120)), cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    if last_gray is not None:
+        diff = cv2.absdiff(gray, last_gray)
+        changed = np.sum(diff > 25)
+        if changed > MOTION_PIXELS:
+            last_motion = now
+    last_gray = gray
 
-        # 2) faces
-        faces = self._time("face_det", self.face_det.detect, frame)
-        if not faces:
-            if people:
-                self.person_no_face_since = self.person_no_face_since or now
-                if now - self.person_no_face_since > 2.0:
-                    self.alert("person", "Person at door (face not visible)", frame)
-            self._show_timing(view, t_start)
-            return view
-        self.person_no_face_since = None
+    if now - last_motion > STAY_AWAKE:
+        status = "sleeping (no motion)"
+        color = (255, 150, 0)
+    else:
+        # 2. person detector
+        objects = face_stuff.detect_objects(frame)
+        people = []
+        has_pizza = False
+        for obj in objects:
+            if obj[0] == "person" and obj[1] > 0.45:
+                people.append(obj)
+            if obj[0] == "pizza":
+                has_pizza = True
+            x, y, w, h = obj[2]
+            cv2.rectangle(display, (x, y), (x + w, y + h), (255, 150, 0), 1)
+            cv2.putText(display, obj[0], (x, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 150, 0), 1)
 
-        face = max(faces, key=lambda f: f[2] * f[3])         # closest person
-        x, y, w, h = [int(v) for v in face[:4]]
-        emb = self._time("face_embed", self.face_rec.embed, frame, face)
-        name, sim = self.known.match(emb)
-
-        # 3) known -> liveness check, unknown -> alert
-        if name:
-            self.unknown_streak = 0
-            status, color = self._check_liveness(name, frame, face, now)
-            text = f"{name} ({sim:.2f}) {status}"
+        if len(people) == 0:
+            status = "no one at the door"
+            color = (255, 255, 255)
         else:
-            self.unknown_streak += 1
-            color, text = RED, f"Unknown ({sim:.2f})"
-            if self.unknown_streak >= 3:
-                if "pizza" in object_names:
-                    self.alert("delivery", "Pizza delivery!", frame)
-                elif object_names & {"suitcase", "backpack", "handbag"}:
-                    self.alert("delivery", "Possible delivery (person with a package/bag)", frame)
+            # 3. face
+            faces = face_stuff.find_faces(frame)
+            if len(faces) == 0:
+                status = "person, but can't see face"
+                color = (255, 255, 255)
+            else:
+                face = face_stuff.biggest_face(faces)
+                emb = face_stuff.get_embedding(frame, face)
+                # 4. known or unknown
+                name, score = face_stuff.who_is_it(emb, known_people, MATCH_THRESHOLD)
+
+                if name is None:
+                    unknown_count += 1
+                    status = "Unknown (" + str(round(score, 2)) + ")"
+                    color = (0, 0, 255)
+                    # wait a few frames so one bad frame doesn't cause an alert
+                    if unknown_count >= 3:
+                        if has_pizza:
+                            alert("Pizza delivery!", frame)
+                        else:
+                            alert("Unknown visitor", frame)
+                elif not LIVENESS_ON:
+                    unknown_count = 0
+                    status = name + " (" + str(round(score, 2)) + ")"
+                    color = (0, 200, 0)
+                    alert("Known: " + name, frame)
                 else:
-                    self.alert("unknown", "Unknown visitor", frame)
+                    unknown_count = 0
+                    # 5. blink check
+                    # start over if it's a new person or they left for a bit
+                    if name != checking_name or now - last_seen_known > 2:
+                        checking_name = name
+                        check_start = now
+                        eyes_were_open = False
+                        blinked = False
+                    last_seen_known = now
 
-        cv2.rectangle(view, (x, y), (x + w, y + h), color, 2)
-        cv2.putText(view, text, (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-        self._show_timing(view, t_start)
-        return view
+                    if not blinked:
+                        b = face_stuff.blink_score(frame)
+                        if b is not None:
+                            if b < 0.2:
+                                eyes_were_open = True
+                            if eyes_were_open and b > 0.45:
+                                blinked = True
 
-    def _check_liveness(self, name, frame, face, now):
-        if not self.blink.ok:
-            self.alert("known", f"Known: {name}", frame)
-            return "", GREEN
-        st = self.liveness.get(name)
-        if st is None or now - st["last_seen"] > 2.0:       # new visit
-            st = {"start": now, "seen_open": False, "blinked": False, "last_seen": now}
-            self.liveness[name] = st
-        st["last_seen"] = now
-        if st["blinked"]:
-            self.alert("known", f"Known: {name} (live)", frame)
-            return "LIVE", GREEN
-        score = self._time("blink", self.blink.eye_closed_score, frame, face)
-        if score is not None:
-            if score < config.BLINK_OPEN:
-                st["seen_open"] = True
-            elif st["seen_open"] and score > config.BLINK_CLOSED:
-                st["blinked"] = True
-                self.alert("known", f"Known: {name} (live)", frame)
-                return "LIVE", GREEN
-        if now - st["start"] > config.LIVENESS_WINDOW_SEC:
-            self.alert("spoof", f"Possible spoof: looks like {name} but never blinked", frame)
-            return "NO BLINK - SPOOF?", RED
-        return "blink to verify...", YELLOW
+                    if blinked:
+                        status = name + " - LIVE"
+                        color = (0, 200, 0)
+                        alert("Known: " + name + " (live)", frame)
+                    elif now - check_start > BLINK_TIME:
+                        status = name + "?? NO BLINK - SPOOF?"
+                        color = (0, 0, 255)
+                        alert("Possible spoof: looks like " + name + " but never blinked", frame)
+                    else:
+                        status = name + " - blink to verify..."
+                        color = (0, 220, 255)
 
-    def _show_timing(self, view, t_start):
-        self.timings["total"].append((time.perf_counter() - t_start) * 1000)
-        parts = [f"{k}:{np.mean(v):.0f}ms" for k, v in self.timings.items() if v]
-        cv2.putText(view, " ".join(parts), (10, view.shape[0] - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, WHITE, 1)
+                x, y, w, h = int(face[0]), int(face[1]), int(face[2]), int(face[3])
+                cv2.rectangle(display, (x, y), (x + w, y + h), color, 2)
 
+    cv2.putText(display, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
-# ---------- local web page (phone/laptop on the same Wi-Fi) ----------
-PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width">
-<title>Doorbell</title><style>body{font-family:sans-serif;margin:12px;max-width:700px}
-img{width:100%;border-radius:6px}li{margin:6px 0}.spoof{color:#c00}.unknown{color:#c60}
-.known{color:#080}.delivery{color:#06c}</style></head><body>
-<h2>Offline Smart Doorbell</h2><img src="/stream"><h3>Recent visitors</h3><ul id=ev></ul>
-<script>async function r(){const e=await (await fetch('/events')).json();
-document.getElementById('ev').innerHTML=e.map(x=>`<li class=${x.kind}><b>${x.time}</b> ${x.label}
- - <a href="/snap/${x.snapshot}">snapshot</a></li>`).join('')||'<li>No visitors yet</li>'}
-r();setInterval(r,2000)</script></body></html>"""
+    # save the latest frame for the web page (write to a temp file first so the page never gets half an image)
+    cv2.imwrite("events/latest_tmp.jpg", display)
+    os.replace("events/latest_tmp.jpg", "events/latest.jpg")
 
+    # print the average time per frame every 30 frames
+    loop_times.append(time.time() - start)
+    frame_count += 1
+    if frame_count % 30 == 0:
+        avg = sum(loop_times) / len(loop_times)
+        print("avg time per frame: " + str(round(avg * 1000)) + " ms")
+        loop_times = []
 
-def start_web(bell, latest):
-    from flask import Flask, Response, jsonify, send_from_directory
-    app = Flask(__name__)
+    if not headless:
+        cv2.imshow("doorbell", display)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
 
-    @app.route("/")
-    def index():
-        return PAGE
-
-    @app.route("/events")
-    def events():
-        return jsonify(list(bell.events))
-
-    @app.route("/snap/<path:name>")
-    def snap(name):
-        return send_from_directory(config.EVENTS_DIR, name)
-
-    @app.route("/stream")
-    def stream():
-        def gen():
-            while True:
-                frame = latest.get("jpg")
-                if frame is not None:
-                    yield b"--f\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
-                time.sleep(0.1)
-        return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=f")
-
-    threading.Thread(target=lambda: app.run(host="0.0.0.0", port=config.WEB_PORT, threaded=True),
-                     daemon=True).start()
-    print(f"web page: http://<this-device-ip>:{config.WEB_PORT}  (or http://localhost:{config.WEB_PORT})")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--headless", action="store_true", help="no window (Pi over SSH)")
-    parser.add_argument("--no-web", action="store_true", help="don't start the web page")
-    parser.add_argument("--video", help="run on a video file instead of the camera")
-    args = parser.parse_args()
-
-    bell = Doorbell()
-    latest = {}
-    if not args.no_web:
-        start_web(bell, latest)
-
-    cap = cv2.VideoCapture(args.video if args.video else config.CAMERA_INDEX)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
-    if not cap.isOpened():
-        raise SystemExit("Could not open camera/video")
-
-    print("running - press q in the window (or Ctrl+C) to stop")
-    try:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            view = bell.process(frame)
-            latest["jpg"] = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
-            if not args.headless:
-                cv2.imshow("Smart Doorbell - q to quit", view)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
-    except KeyboardInterrupt:
-        pass
-    cap.release()
-    cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()
+cam.release()
+cv2.destroyAllWindows()

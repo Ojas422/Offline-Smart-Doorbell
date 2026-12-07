@@ -1,47 +1,39 @@
-"""Enrollment: turn the photos in data/enroll/<name>/ into saved face embeddings.
-
-  python enroll.py                 # uses data/enroll/*/
-  python enroll.py --dir my_photos # uses my_photos/*/
-
-There is no training here: the SFace CNN is already trained. We just store the
-embeddings (128 numbers per photo) in data/known_faces.npz. Only the numbers are
-saved, not the photos, so the "known people" file doesn't contain anyone's picture.
-To add a new person: add a folder of their photos and run this again.
-"""
-import argparse
-from pathlib import Path
+# Enrollment - goes through photos/<name>/ for each person and saves their face embeddings.
+# No training happens here, SFace is already trained. We only save the 128 numbers
+# for each photo (not the photos themselves) in data/known_faces.pkl
+#
+# To add someone new: python take_photos.py Name, then run this again.
 
 import cv2
-import numpy as np
+import os
+import pickle
 
-import config
-from models import FaceDetector, FaceRecognizer
+import face_stuff
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--dir", default=str(config.DATA_DIR / "enroll"))
-args = parser.parse_args()
+face_stuff.load_face_models()
 
-det, rec = FaceDetector(), FaceRecognizer()
-names, embeddings = [], []
-for person_dir in sorted(p for p in Path(args.dir).iterdir() if p.is_dir()):
-    used = 0
-    for img_path in sorted(person_dir.glob("*")):
-        img = cv2.imread(str(img_path))
+known_people = {}
+
+for name in os.listdir("photos"):
+    person_folder = os.path.join("photos", name)
+    if not os.path.isdir(person_folder):
+        continue
+    known_people[name] = []
+
+    for file in os.listdir(person_folder):
+        img = cv2.imread(os.path.join(person_folder, file))
         if img is None:
             continue
-        faces = det.detect(img)
-        if not faces:
-            print(f"  no face found in {img_path.name}, skipping")
+        faces = face_stuff.find_faces(img)
+        if len(faces) == 0:
+            print("  couldn't find a face in", file)
             continue
-        biggest = max(faces, key=lambda f: f[2] * f[3])
-        embeddings.append(rec.embed(img, biggest))
-        names.append(person_dir.name)
-        used += 1
-    print(f"{person_dir.name}: {used} photos enrolled")
+        face = face_stuff.biggest_face(faces)
+        known_people[name].append(face_stuff.get_embedding(img, face))
 
-if not names:
-    raise SystemExit("No faces enrolled. Put photos in data/enroll/<name>/ first.")
+    print(name + ": " + str(len(known_people[name])) + " photos used")
 
-config.DATA_DIR.mkdir(exist_ok=True)
-np.savez(config.KNOWN_FACES_FILE, names=np.array(names), embeddings=np.stack(embeddings))
-print(f"saved {len(names)} embeddings for {len(set(names))} people -> {config.KNOWN_FACES_FILE}")
+os.makedirs("data", exist_ok=True)
+with open("data/known_faces.pkl", "wb") as f:
+    pickle.dump(known_people, f)
+print("saved to data/known_faces.pkl")

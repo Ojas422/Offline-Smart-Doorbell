@@ -1,36 +1,27 @@
-"""Step 1: make sure the camera works.  Press q to quit.
-
-On the Pi over SSH (no screen) run:  python camera_test.py --headless
-It will save one picture to camera_test.jpg instead of opening a window.
-"""
-import argparse
-
+# quick test to make sure the camera works
+# laptop: python camera_test.py   (q to quit)
+# pi over ssh: python camera_test.py --headless   (saves one picture instead)
 import cv2
+import sys
 
-import config
+cam = cv2.VideoCapture(0)
+if not cam.isOpened():
+    print("Can't open the camera :(")
+    sys.exit()
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--headless", action="store_true")
-args = parser.parse_args()
-
-cap = cv2.VideoCapture(config.CAMERA_INDEX)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
-if not cap.isOpened():
-    raise SystemExit("Could not open the camera. Check it's plugged in / allowed in privacy settings.")
-
-if args.headless:
-    for _ in range(10):          # let auto-exposure settle
-        ok, frame = cap.read()
+if "--headless" in sys.argv:
+    for i in range(10):   # first few frames are dark while the camera adjusts
+        ret, frame = cam.read()
     cv2.imwrite("camera_test.jpg", frame)
-    print("saved camera_test.jpg", frame.shape)
+    print("saved camera_test.jpg, size:", frame.shape)
 else:
     while True:
-        ok, frame = cap.read()
-        if not ok:
+        ret, frame = cam.read()
+        if not ret:
             break
-        cv2.imshow("camera test - press q to quit", frame)
+        cv2.imshow("camera test", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
     cv2.destroyAllWindows()
-cap.release()
+
+cam.release()

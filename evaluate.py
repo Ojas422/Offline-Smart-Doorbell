@@ -1,78 +1,93 @@
-"""Accuracy test for known / unknown recognition.
-
-Put test photos (NOT the same photos used for enrollment) in:
-  data/test/Ojas/*.jpg   data/test/Munir/*.jpg   data/test/unknown/*.jpg
-Then run:  python evaluate.py
-
-Prints accuracy at the current threshold, tries a range of thresholds, and saves
-results/threshold_sweep.png (a graph for the poster).
-"""
+# Accuracy test.
+# Needs test photos that are DIFFERENT from the enrollment photos:
+#   test_photos/Ojas/, test_photos/Munir/, test_photos/unknown/
+# (use take_photos.py with "test_photos" as the folder)
+#
+# Prints how many it got right and tries different thresholds.
+# Saves a graph to results/threshold_graph.png for the poster.
 
 import cv2
-import numpy as np
+import os
+import pickle
 
-import config
-from models import FaceDetector, FaceRecognizer, KnownFaces
+import face_stuff
 
-test_dir = config.DATA_DIR / "test"
-det, rec, known = FaceDetector(), FaceRecognizer(), KnownFaces()
-if not known.names:
-    raise SystemExit("Run enroll.py first")
+face_stuff.load_face_models()
+with open("data/known_faces.pkl", "rb") as f:
+    known_people = pickle.load(f)
 
-truth, best_name, best_sim = [], [], []
-for person_dir in sorted(p for p in test_dir.iterdir() if p.is_dir()):
-    for img_path in sorted(person_dir.glob("*")):
-        img = cv2.imread(str(img_path))
+# first get the best match score for every test photo
+results = []   # (real name, best matching name, score)
+for real_name in os.listdir("test_photos"):
+    folder = os.path.join("test_photos", real_name)
+    if not os.path.isdir(folder):
+        continue
+    for file in os.listdir(folder):
+        img = cv2.imread(os.path.join(folder, file))
         if img is None:
             continue
-        faces = det.detect(img)
-        if not faces:
+        faces = face_stuff.find_faces(img)
+        if len(faces) == 0:
             continue
-        face = max(faces, key=lambda f: f[2] * f[3])
-        sims = known.embeddings @ rec.embed(img, face)
-        i = int(np.argmax(sims))
-        truth.append(person_dir.name if person_dir.name in known.names else "unknown")
-        best_name.append(known.names[i])
-        best_sim.append(float(sims[i]))
+        emb = face_stuff.get_embedding(img, face_stuff.biggest_face(faces))
+        best_name, best_score = face_stuff.who_is_it(emb, known_people, 0)  # threshold 0 = always give a name
+        if real_name not in known_people:
+            real_name = "unknown"
+        results.append((real_name, best_name, best_score))
 
-truth, best_name, best_sim = np.array(truth), np.array(best_name), np.array(best_sim)
-print(f"{len(truth)} test faces ({', '.join(f'{n}: {(truth == n).sum()}' for n in sorted(set(truth)))})")
+print("tested", len(results), "photos")
 
 
-def accuracy(th):
-    pred = np.where(best_sim >= th, best_name, "unknown")
-    return np.mean(pred == truth), pred
+def accuracy(threshold):
+    correct = 0
+    for real_name, best_name, score in results:
+        if score >= threshold:
+            guess = best_name
+        else:
+            guess = "unknown"
+        if guess == real_name:
+            correct += 1
+    return correct / len(results) * 100
 
 
-acc, pred = accuracy(config.MATCH_THRESHOLD)
-print(f"\nThreshold {config.MATCH_THRESHOLD}: accuracy {acc * 100:.1f}%")
-for label in sorted(set(truth)):
-    m = truth == label
-    print(f"  {label:10s} {np.mean(pred[m] == label) * 100:5.1f}% correct ({m.sum()} photos)")
-false_accept = np.mean(pred[truth == "unknown"] != "unknown") if (truth == "unknown").any() else 0
-print(f"  strangers wrongly let in as 'known': {false_accept * 100:.1f}%")
+# accuracy for each person at our threshold
+threshold = 0.363
+print("\nthreshold", threshold, "->", round(accuracy(threshold), 1), "% correct overall")
+names = set(r[0] for r in results)
+for n in names:
+    total = 0
+    right = 0
+    for real_name, best_name, score in results:
+        if real_name != n:
+            continue
+        total += 1
+        guess = best_name if score >= threshold else "unknown"
+        if guess == n:
+            right += 1
+    print("  " + n + ": " + str(right) + "/" + str(total))
 
-ths = np.round(np.arange(0.20, 0.71, 0.02), 2)
-accs = [accuracy(t)[0] for t in ths]
-best_acc = max(accs)
-# among equally good thresholds pick the one closest to the one we use now
-best = min((t for t, a in zip(ths, accs) if a == best_acc), key=lambda t: abs(t - config.MATCH_THRESHOLD))
-print(f"\nBest threshold on this test set: {best} ({max(accs) * 100:.1f}%)")
+# try a bunch of thresholds
+thresholds = []
+accs = []
+t = 0.2
+while t <= 0.7:
+    thresholds.append(round(t, 2))
+    accs.append(accuracy(t))
+    t += 0.02
 
-config.RESULTS_DIR.mkdir(exist_ok=True)
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    plt.figure(figsize=(6, 3.5))
-    plt.plot(ths, np.array(accs) * 100, marker="o")
-    plt.axvline(config.MATCH_THRESHOLD, color="gray", ls="--", label="threshold used")
-    plt.xlabel("cosine similarity threshold")
-    plt.ylabel("accuracy (%)")
-    plt.title("Known / unknown accuracy vs. threshold")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(config.RESULTS_DIR / "threshold_sweep.png", dpi=150)
-    print(f"saved {config.RESULTS_DIR / 'threshold_sweep.png'}")
-except ImportError:
-    print("(install matplotlib to get the graph)")
+best = thresholds[accs.index(max(accs))]
+print("\nbest threshold on these photos:", best, "(" + str(round(max(accs), 1)) + "%)")
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+os.makedirs("results", exist_ok=True)
+plt.plot(thresholds, accs, marker="o")
+plt.axvline(threshold, color="gray", linestyle="--", label="threshold we use")
+plt.xlabel("similarity threshold")
+plt.ylabel("accuracy (%)")
+plt.title("Known/unknown accuracy vs threshold")
+plt.legend()
+plt.savefig("results/threshold_graph.png")
+print("saved results/threshold_graph.png")
