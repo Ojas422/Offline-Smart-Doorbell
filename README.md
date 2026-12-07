@@ -1,49 +1,40 @@
-# Offline Smart Doorbell (code)
+# Offline Smart Doorbell - code
 
-Code for our EC-ENG 535/635 project (Ojas Singhvi and Munir Safwan). The proposal is in our other repo, [Intelligent-Offline-Smart-Doorbell](https://github.com/Ojas422/Intelligent-Offline-Smart-Doorbell).
+EC-ENG 535/635 project by Ojas Singhvi and Munir Safwan. Our proposal is in the other repo: [Intelligent-Offline-Smart-Doorbell](https://github.com/Ojas422/Intelligent-Offline-Smart-Doorbell)
 
-The doorbell runs completely on a Raspberry Pi 4 with a USB webcam. It detects a person at the door, checks if they're someone in the household, and shows alerts on a web page that a phone on the same Wi-Fi can open. Nothing goes to the cloud.
+A doorbell that runs completely on a Raspberry Pi 4 with a USB webcam (Logitech C270). It detects a person, checks if it's someone we know, and shows alerts on a web page that a phone on the same wifi can open. Nothing is sent to the cloud.
 
-**What makes ours different: a liveness check.** A face recognition doorbell can be fooled by holding up a photo of someone who lives there. A photo can't blink, so when the doorbell recognizes a known face it waits a few seconds for a blink before it says "Known (live)". If there's no blink, it raises a "Possible spoof" alert.
+**Our extra feature - blink check (anti-spoofing):** face recognition can be tricked by holding up a photo of someone who lives there. A photo can't blink, so when the doorbell sees a known face it waits up to 4 seconds for a blink. Blink = "Known (live)", no blink = "Possible spoof" alert.
 
 ## How it works
 
 ```
-camera -> motion check -> person detector -> face detector -> face embedding -> known/unknown
-                          (EfficientDet-    (YuNet)          (SFace CNN)          |
-                           Lite0, TFLite)                                         v
-                                                       known -> blink check (MediaPipe) -> LIVE or SPOOF?
-                                                       unknown -> "Unknown visitor" (or "Pizza delivery!")
+camera -> motion? -> person detector -> find face -> face embedding -> known or unknown?
+                     (EfficientDet-Lite0)  (YuNet)      (SFace)              |
+                                                         known -> blink check -> LIVE / SPOOF?
+                                                         unknown -> "Unknown visitor" (or "Pizza delivery!")
                                                                           |
-                                                    log file + snapshot + web page (+ MQTT)
+                                                       snapshot + events/log.txt -> web page
 ```
 
-- **Motion check:** the models only run for 5 seconds after something moves, so the Pi isn't working hard when nobody is there.
-- **Person detector:** EfficientDet-Lite0, a pretrained TensorFlow Lite model (COCO dataset). It also finds "pizza" and bags, which we use for the delivery feature.
-- **Face detector + embedding:** YuNet finds the face and SFace turns it into 128 numbers. We compare those numbers to the saved numbers of enrolled people (cosine similarity). No training is needed. Adding a person just means saving their embeddings.
-- **Blink check:** MediaPipe Face Landmarker gives an "eye closed" score. Known people have to blink within 4 seconds.
-
-All models are pretrained: EfficientDet-Lite0 and Face Landmarker from Google MediaPipe, YuNet and SFace from OpenCV Zoo.
+Models (all pretrained, we didn't train anything):
+- EfficientDet-Lite0 (TensorFlow Lite, int8) - Google MediaPipe - finds people (and pizza)
+- YuNet - OpenCV Zoo - finds faces
+- SFace - OpenCV Zoo - turns a face into 128 numbers, we compare these with cosine similarity
+- Face Landmarker - Google MediaPipe - gives an "eye closed" score for the blink check
 
 ## Files
+- `face_stuff.py` - helper functions for the models
+- `doorbell.py` - the main program
+- `webpage.py` - web page for the phone
+- `take_photos.py` - take photos of someone
+- `enroll.py` - save the face embeddings of everyone in `photos/`
+- `evaluate.py` - accuracy test + threshold graph
+- `benchmark.py` - how fast each model is
+- `camera_test.py`, `download_models.py`
 
-| file | what it does |
-|---|---|
-| `config.py` | all the settings (thresholds, camera, etc.) |
-| `download_models.py` | downloads the 4 model files into `models/` |
-| `camera_test.py` | step 1, checks the camera works |
-| `collect_images.py` | takes photos of a person for enrollment or testing |
-| `enroll.py` | turns enrollment photos into saved embeddings |
-| `doorbell.py` | the doorbell itself + web page |
-| `evaluate.py` | accuracy test + threshold graph |
-| `benchmark.py` | speed of each model on this device |
-| `models.py` | wrappers around the models |
-
-## Setup (laptop or Pi)
-
-On the Pi use the **64-bit** Raspberry Pi OS.
-
-```bash
+## Setup (Pi needs the 64-bit OS)
+```
 git clone https://github.com/Ojas422/Offline-Smart-Doorbell.git
 cd Offline-Smart-Doorbell
 python3 -m venv venv
@@ -52,34 +43,29 @@ pip install -r requirements.txt
 python download_models.py
 ```
 
-## Running it
-
-```bash
-python camera_test.py                    # (Pi over SSH: add --headless, saves camera_test.jpg)
-
-python collect_images.py --label Ojas    # 10 photos of Ojas -> data/enroll/Ojas
-python collect_images.py --label Munir
-python enroll.py                         # save the embeddings
-
-python doorbell.py                       # (Pi over SSH: python doorbell.py --headless)
+## Running
 ```
+python camera_test.py --headless     # (leave off --headless on a laptop)
 
-Then open `http://<pi-ip-address>:5000` on a phone or laptop on the same network to see the live video and the visitor log. On the Pi, `hostname -I` shows the IP address.
+python take_photos.py Ojas --headless
+python take_photos.py Munir --headless
+python enroll.py
 
-## Getting results for the poster
-
-```bash
-# test photos must be different from the enrollment photos
-python collect_images.py --label Ojas --out data/test --n 20
-python collect_images.py --label Munir --out data/test --n 20
-python collect_images.py --label unknown --out data/test --n 20   # friends who aren't enrolled
-
-python evaluate.py      # accuracy + results/threshold_sweep.png
-python benchmark.py     # speed per model -> results/benchmark_<device>.csv (run on laptop AND Pi)
+python webpage.py &                  # web page in the background
+python doorbell.py --headless
 ```
+Then open `http://<pi ip>:5000` on a phone/laptop on the same wifi (`hostname -I` on the Pi shows the ip).
 
-**Spoof test:** run `doorbell.py`, hold up a photo of Ojas on a phone 10 times and count the "Possible spoof" alerts. Then do it 10 times in person, blinking normally, and count the "Known (live)" alerts. Run it once with `LIVENESS_ENABLED = False` in `config.py` to show the photo gets let in without the blink check.
+## Testing
+```
+python take_photos.py Ojas test_photos 20 --headless
+python take_photos.py Munir test_photos 20 --headless
+python take_photos.py unknown test_photos 20 --headless    # friends who aren't enrolled
+python evaluate.py
+python benchmark.py
+```
+Spoof test: hold a photo of Ojas up to the camera 10 times and count the "Possible spoof" alerts, then 10 times in person. Set `LIVENESS_ON = False` in doorbell.py to show that without the blink check the photo gets in.
 
-## Privacy
+Photos, embeddings and snapshots stay on the Pi (they're in .gitignore).
 
-Photos, embeddings and snapshots stay on the device and are in `.gitignore`, so they never get pushed to GitHub.
+We used Claude (AI) to help write and simplify the code.
