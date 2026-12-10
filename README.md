@@ -68,4 +68,3 @@ Spoof test: hold a photo of Ojas up to the camera 10 times and count the "Possib
 
 Photos, embeddings and snapshots stay on the Pi (they're in .gitignore).
 
-We used Claude (AI) to help write and simplify the code.
